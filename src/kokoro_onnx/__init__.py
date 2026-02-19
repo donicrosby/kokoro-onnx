@@ -8,6 +8,7 @@ import platform
 import re
 import time
 from collections.abc import AsyncGenerator
+from pathlib import Path
 
 import numpy as np
 import onnxruntime as rt
@@ -35,20 +36,62 @@ class Kokoro:
         self.config.validate()
 
         # See list of providers https://github.com/microsoft/onnxruntime/issues/22101#issuecomment-2357667377
-        providers = ["CPUExecutionProvider"]
+        providers: list[str] = ["CPUExecutionProvider"]
 
         # Check if kokoro-onnx installed with kokoro-onnx[gpu] feature (Windows/Linux)
         gpu_enabled = importlib.util.find_spec("onnxruntime-gpu")
         if gpu_enabled:
-            providers: list[str] = rt.get_available_providers()
+            providers = rt.get_available_providers()
 
-        # Check if ONNX_PROVIDER environment variable was set
-        env_provider = os.getenv("ONNX_PROVIDER")
-        if env_provider:
-            providers = [env_provider]
+        provider_options: list[dict[str, str]] | None = None
+
+        # ONNX_PROVIDER_CONFIG: JSON with "providers" and optional "provider_options"
+        # e.g. {"providers": ["OpenVINOExecutionProvider"], "provider_options": [{"device_type": "CPU"}]}
+        env_config = os.getenv("ONNX_PROVIDER_CONFIG")
+        if env_config:
+            try:
+                config = json.loads(env_config)
+                providers = config.get("providers")
+                if not isinstance(providers, list) or not all(
+                    isinstance(p, str) for p in providers
+                ):
+                    raise ValueError(
+                        "ONNX_PROVIDER_CONFIG: \"providers\" must be a list of strings"
+                    )
+                provider_options = config.get("provider_options")
+                if provider_options is not None:
+                    if not isinstance(provider_options, list) or len(
+                        provider_options
+                    ) != len(providers):
+                        raise ValueError(
+                            "ONNX_PROVIDER_CONFIG: \"provider_options\" must be a list "
+                            "with same length as \"providers\""
+                        )
+                    provider_options = [
+                        {str(k): str(v) for k, v in (p or {}).items()}
+                        for p in provider_options
+                    ]
+                else:
+                    provider_options = [{}] * len(providers)
+            except json.JSONDecodeError as e:
+                raise ValueError(
+                    f"ONNX_PROVIDER_CONFIG: invalid JSON: {e}"
+                ) from e
+        else:
+            # ONNX_PROVIDER: single provider name (legacy)
+            env_provider = os.getenv("ONNX_PROVIDER")
+            if env_provider:
+                providers = [env_provider]
 
         log.debug(f"Providers: {providers}")
-        self.sess = rt.InferenceSession(model_path, providers=providers)
+        if provider_options is not None:
+            self.sess = rt.InferenceSession(
+                model_path,
+                providers=providers,
+                provider_options=provider_options,
+            )
+        else:
+            self.sess = rt.InferenceSession(model_path, providers=providers)
         self.voices: np.ndarray = np.load(voices_path)
 
         vocab = self._load_vocab(vocab_config)
@@ -71,6 +114,104 @@ class Kokoro:
         vocab = instance._load_vocab(vocab_config)
         instance.tokenizer = Tokenizer(espeak_config, vocab=vocab)
         return instance
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        repo_id: str,
+        model_filename: str,
+        *,
+        voices_filename: str | None = None,
+        voices_subdir: str | None = None,
+        revision: str | None = None,
+        cache_dir: str | None = None,
+        espeak_config: EspeakConfig | None = None,
+        vocab_config: dict | str | None = None,
+    ):
+        """Load Kokoro from a Hugging Face Hub repo (e.g. onnx-community/Kokoro-82M-v1.0-ONNX).
+
+        Requires the optional dependency: pip install kokoro-onnx[hf]
+
+        Provide exactly one of voices_filename or voices_subdir:
+        - voices_filename: path to a single voices file in the repo (e.g. \"voices-v1.0.bin\").
+        - voices_subdir: folder of per-voice .bin files; they are downloaded and assembled
+          into one npz (e.g. \"voices\" for onnx-community layout).
+
+        Example:
+            kokoro = Kokoro.from_pretrained(
+                \"onnx-community/Kokoro-82M-v1.0-ONNX\",
+                model_filename=\"onnx/model.onnx\",
+                voices_subdir=\"voices\",
+            )
+        """
+        try:
+            from huggingface_hub import HfApi, hf_hub_download
+        except ImportError as e:
+            raise ImportError(
+                "Loading from Hugging Face Hub requires the optional dependency huggingface_hub. "
+                "Install it with: pip install kokoro-onnx[hf]"
+            ) from e
+
+        if (voices_filename is None) == (voices_subdir is None):
+            raise ValueError(
+                "Provide exactly one of voices_filename or voices_subdir."
+            )
+
+        kwargs = {"revision": revision, "cache_dir": cache_dir}
+        model_path = hf_hub_download(
+            repo_id=repo_id, filename=model_filename, **kwargs
+        )
+
+        if voices_filename is not None:
+            voices_path = hf_hub_download(
+                repo_id=repo_id, filename=voices_filename, **kwargs
+            )
+        else:
+            api = HfApi()
+            files = api.list_repo_files(repo_id=repo_id, revision=revision)
+            prefix = voices_subdir.rstrip("/") + "/"
+            voice_files = [
+                f for f in files
+                if f.startswith(prefix) and f.endswith(".bin")
+            ]
+            if not voice_files:
+                raise FileNotFoundError(
+                    f"No .bin files found under {prefix} in {repo_id}"
+                )
+
+            cache_base = Path(
+                cache_dir
+                or os.environ.get(
+                    "HF_HUB_CACHE",
+                    os.path.expanduser("~/.cache/huggingface/hub"),
+                )
+            )
+            safe_repo = repo_id.replace("/", "--")
+            rev = revision or "main"
+            assembled_dir = cache_base / "kokoro_assembled_voices" / safe_repo / rev
+            assembled_path = assembled_dir / "voices.npz"
+            assembled_dir.mkdir(parents=True, exist_ok=True)
+
+            if not assembled_path.exists():
+                voices_dict: dict[str, NDArray[np.float32]] = {}
+                for rel_path in sorted(voice_files):
+                    path = hf_hub_download(
+                        repo_id=repo_id,
+                        filename=rel_path,
+                        **kwargs,
+                    )
+                    stem = Path(rel_path).stem
+                    arr = np.fromfile(path, dtype=np.float32).reshape(-1, 1, 256)
+                    voices_dict[stem] = arr
+                np.savez(assembled_path, **voices_dict)
+            voices_path = str(assembled_path)
+
+        return cls(
+            model_path=model_path,
+            voices_path=voices_path,
+            espeak_config=espeak_config,
+            vocab_config=vocab_config,
+        )
 
     def _load_vocab(self, vocab_config: dict | str | None) -> dict:
         """Load vocabulary from config file or dictionary.
@@ -108,11 +249,11 @@ class Kokoro:
         voice = voice[len(tokens)]
         tokens = [[0, *tokens, 0]]
         if "input_ids" in [i.name for i in self.sess.get_inputs()]:
-            # Newer export versions
+            # Newer export versions (incl. onnx-community: speed is float)
             inputs = {
                 "input_ids": tokens,
                 "style": np.array(voice, dtype=np.float32),
-                "speed": np.array([speed], dtype=np.int32),
+                "speed": np.array([speed], dtype=np.float32),
             }
         else:
             inputs = {

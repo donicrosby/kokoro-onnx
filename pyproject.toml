@@ -27,6 +27,11 @@ gpu = [
     # onnxruntime-gpu is not available on Linux ARM or macOS
     "onnxruntime-gpu>=1.20.1; platform_machine == 'x86_64' and sys_platform != 'darwin'",
 ]
+# Hugging Face Hub for community models (e.g. onnx-community/Kokoro-82M-v1.0-ONNX)
+# Install with kokoro-onnx[hf]
+hf = [
+    "huggingface_hub>=0.26.0",
+]
 
 [build-system]
 requires = ["hatchling"]

@@ -66,6 +66,27 @@ That's it! `audio.wav` should be created.
 
 See [examples](examples)
 
+## Community models (Hugging Face Hub)
+
+To use ONNX models from the Hub (e.g. [onnx-community/Kokoro-82M-v1.0-ONNX](https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX)), install the optional dependency and use `from_pretrained`:
+
+```console
+pip install kokoro-onnx[hf]
+```
+
+```python
+from kokoro_onnx import Kokoro
+
+kokoro = Kokoro.from_pretrained(
+    "onnx-community/Kokoro-82M-v1.0-ONNX",
+    model_filename="onnx/model.onnx",
+    voices_subdir="voices",
+)
+audio, sr = kokoro.create("Hello, world.", voice="af_bella")
+```
+
+For quantized models use e.g. `model_filename="onnx/model_quantized.onnx"`.
+
 ## Voices
 
 See the latest voices and languages in [Kokoro-82M/VOICES.md](https://huggingface.co/hexgrad/Kokoro-82M/blob/main/VOICES.md)

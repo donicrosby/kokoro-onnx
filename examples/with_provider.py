@@ -11,8 +11,10 @@ Setup:
    wget https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin
 
 Run:
-macOS/Linux: ONNX_PROVIDER="CPUExecutionProvider" python examples/with_provider.py
-Windows PowerShell: $env:ONNX_PROVIDER="CPUExecutionProvider" ; python examples/with_provider.py
+  ONNX_PROVIDER="CPUExecutionProvider" python examples/with_provider.py
+
+For provider options (e.g. OpenVINO device), use ONNX_PROVIDER_CONFIG (JSON):
+  ONNX_PROVIDER_CONFIG='{"providers":["OpenVINOExecutionProvider"],"provider_options":[{"device_type":"CPU"}]}' python examples/with_provider.py
 """
 
 import soundfile as sf
